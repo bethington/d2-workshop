@@ -11,6 +11,14 @@ A VS Code extension for Diablo II 1.13c modding. Browse MPQ archives, edit game 
 - **A binary patch can be checked and undone.** Patches are schema-defined hex edits that you can verify and revert one at a time.
 - **A mod is shared as one file.** Export and import mod packages, with conflict detection.
 
+A durability of 300 is flagged because the column's limit is 255:
+
+![The table editor with a durability of 300 flagged in red](docs/images/table-editor-bad-value.jpg)
+
+The save queue shows each change, old value to new, before anything is written to the archive:
+
+![The save queue listing three pending changes to armor.txt](docs/images/save-queue-diff.jpg)
+
 ## Features
 
 ### MPQ Archive Browser
