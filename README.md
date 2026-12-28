@@ -2,6 +2,15 @@
 
 A VS Code extension for Diablo II 1.13c modding. Browse MPQ archives, edit game data tables, view and edit DC6 sprites, patch binaries, and share mods.
 
+## What you get
+
+- **A bad value is caught in the editor, not in the game.** Tables are schema-aware: columns that reference other tables offer only valid values, integer columns check their range, and duplicate keys are flagged.
+- **A half-applied change cannot break your mod.** Every edit is staged in a save queue with a cell-level diff, published atomically, and the original files are backed up first.
+- **Game files open without unpacking archives.** A virtual `d2mpq://` filesystem reads and writes files inside MPQ archives.
+- **Sprites are edited in place.** A DC6 viewer and editor with PNG import, palette mapping and a GIMP round trip.
+- **A binary patch can be checked and undone.** Patches are schema-defined hex edits that you can verify and revert one at a time.
+- **A mod is shared as one file.** Export and import mod packages, with conflict detection.
+
 ## Features
 
 ### MPQ Archive Browser
