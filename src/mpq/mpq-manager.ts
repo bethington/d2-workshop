@@ -131,6 +131,7 @@ export class MpqManager {
   /**
    * Write a file to an MPQ archive.
    * Closes the read-only handle, reopens for writing, writes, then invalidates cache.
+   * mpqName may also be an absolute path, as for the copy that publishing builds.
    */
   writeFile(mpqName: string, fileName: string, data: Uint8Array): void {
     const stormlib = getStormLib();
@@ -139,7 +140,7 @@ export class MpqManager {
     this.closeAll();
 
     // Open in read-write mode (flags = 0 means no read-only flag)
-    const fullPath = path.join(this.workspaceRoot, mpqName);
+    const fullPath = path.resolve(this.workspaceRoot, mpqName);
     const handle = stormlib.openArchive(fullPath, 0);
 
     try {
@@ -159,6 +160,7 @@ export class MpqManager {
   /**
    * Delete a file from an MPQ archive.
    * Used to remove .bin cache files when .txt files are modified.
+   * Does nothing if the file is not there; throws if it cannot be removed.
    */
   deleteFile(mpqName: string, fileName: string): void {
     const stormlib = getStormLib();
@@ -166,14 +168,17 @@ export class MpqManager {
     // Close ALL open archive handles to release file locks
     this.closeAll();
 
-    const fullPath = path.join(this.workspaceRoot, mpqName);
+    const fullPath = path.resolve(this.workspaceRoot, mpqName);
     const handle = stormlib.openArchive(fullPath, 0);
 
     try {
       const normalizedName = fileName.replace(/\//g, "\\");
       // Check if file exists before trying to delete
-      if (stormlib.hasFile(handle, normalizedName)) {
-        stormlib.removeFile(handle, normalizedName);
+      if (
+        stormlib.hasFile(handle, normalizedName) &&
+        !stormlib.removeFile(handle, normalizedName)
+      ) {
+        throw new Error(`Failed to delete ${normalizedName} from ${mpqName}`);
       }
     } finally {
       stormlib.closeArchive(handle);
@@ -223,7 +228,7 @@ export class MpqManager {
       return this.archives.get(key)!;
     }
 
-    const fullPath = path.join(this.workspaceRoot, mpqName);
+    const fullPath = path.resolve(this.workspaceRoot, mpqName);
     if (!fs.existsSync(fullPath)) {
       throw new Error(`MPQ file not found: ${fullPath}`);
     }

@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import * as path from "path";
 import * as fs from "fs";
 import { MpqManager } from "../mpq/mpq-manager";
+import { replaceFilesTogether, ReplaceFilesError } from "./replace-files";
 
 export interface CellDiff {
   /** Row identifier (first column value, or row index if empty) */
@@ -158,6 +159,11 @@ export class SaveQueue {
     this._onDidChange.fire();
   }
 
+  /**
+   * Publish every queued change, or none of them. If anything fails, files that
+   * were already replaced are put back and the whole queue is kept.
+   * See replaceFilesTogether for what this cannot cover (e.g. power loss).
+   */
   async publish(): Promise<void> {
     if (this.changes.length === 0) {
       vscode.window.showInformationMessage("No pending changes to publish.");
@@ -181,77 +187,85 @@ export class SaveQueue {
         await this.createBackups();
       }
 
-      const mpqChanges = this.changes.filter(
-        (c): c is MpqFileChange => c.type === "mpq-file"
+      const leftovers = this.applyAllChanges();
+      const count = this.changes.length;
+      this.clearQueue();
+      vscode.window.showInformationMessage(
+        `Successfully published ${count} change(s).`
       );
-      const binaryChanges = this.changes.filter(
-        (c): c is BinaryGlobalChange => c.type === "binary-global"
-      );
-
-      let mpqPublished = 0;
-      let binaryPublished = 0;
-      const errors: string[] = [];
-
-      // Apply MPQ changes — continue on individual failures
-      for (const change of mpqChanges) {
-        try {
-          await this.publishSingleMpqChange(change);
-          mpqPublished++;
-        } catch (err) {
-          const uri = vscode.Uri.parse(change.uri);
-          const fileName = uri.path.split("/").pop() || change.uri;
-          errors.push(`${fileName}: ${err instanceof Error ? err.message : err}`);
-        }
-      }
-
-      // Invalidate MPQ cache after writes
-      if (mpqPublished > 0 && this.mpqManager) {
-        const mpqNames = new Set(mpqChanges.map(c => {
-          const uri = vscode.Uri.parse(c.uri);
-          return decodeURIComponent(uri.authority);
-        }));
-        for (const name of mpqNames) {
-          this.mpqManager.invalidate(name);
-        }
-      }
-
-      // Apply binary changes
-      if (binaryChanges.length > 0) {
-        try {
-          await this.publishBinaryChanges(binaryChanges);
-          binaryPublished = binaryChanges.length;
-        } catch (err) {
-          errors.push(`Binary patches: ${err instanceof Error ? err.message : err}`);
-        }
-      }
-
-      // Only clear successfully published changes
-      const totalPublished = mpqPublished + binaryPublished;
-      if (errors.length === 0) {
-        this.clearQueue();
-        vscode.window.showInformationMessage(
-          `Successfully published ${totalPublished} change(s).`
-        );
-      } else if (totalPublished > 0) {
-        // Partial success — remove published, keep failed
-        this.changes = this.changes.filter(c => {
-          if (c.type === "mpq-file") return errors.some(e => e.includes(c.uri));
-          if (c.type === "binary-global") return binaryPublished === 0;
-          return true;
-        });
-        this.saveQueue();
-        this._onDidChange.fire();
+      if (leftovers.length > 0) {
         vscode.window.showWarningMessage(
-          `Published ${totalPublished} change(s) but ${errors.length} failed:\n${errors.join("\n")}`
-        );
-      } else {
-        vscode.window.showErrorMessage(
-          `Publish failed:\n${errors.join("\n")}`
+          `These temporary files could not be deleted and are safe to remove: ${leftovers.join(", ")}`
         );
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      vscode.window.showErrorMessage(`Publish failed: ${msg}`);
+      vscode.window.showErrorMessage(this.describePublishFailure(err));
+    }
+  }
+
+  private describePublishFailure(err: unknown): string {
+    const reason = err instanceof Error ? err.message : String(err);
+    const kept = `All ${this.changes.length} pending change(s) are still in the queue.`;
+
+    if (err instanceof ReplaceFilesError && err.unrestored.length > 0) {
+      const files = err.unrestored
+        .map((f) => `${path.basename(f.target)} (previous version saved as ${f.previousVersion})`)
+        .join(", ");
+      return `Publish failed: ${reason}\nSome files could not be put back: ${files}. Rename each saved file to its original name to restore it. ${kept}`;
+    }
+    if (err instanceof ReplaceFilesError && err.rolledBack) {
+      return `Publish failed: ${reason}\nFiles that had already been replaced were put back. ${kept}`;
+    }
+    return `Publish failed: ${reason}\nNo game files were changed. ${kept}`;
+  }
+
+  /** Apply the whole queue as one unit. Returns working files left behind. */
+  private applyAllChanges(): string[] {
+    // One entry per file on disk, however many edits it has
+    const byTarget = new Map<string, QueuedChange[]>();
+    for (const change of this.changes) {
+      const target = this.resolveTarget(change);
+      const existing = byTarget.get(target);
+      if (existing) existing.push(change);
+      else byTarget.set(target, [change]);
+    }
+
+    return replaceFilesTogether(
+      Array.from(byTarget, ([target, changes]) => ({
+        target,
+        build: (stagedPath: string) => {
+          const mpqChanges = changes.filter(
+            (c): c is MpqFileChange => c.type === "mpq-file"
+          );
+          const binaryChanges = changes.filter(
+            (c): c is BinaryGlobalChange => c.type === "binary-global"
+          );
+          for (const change of mpqChanges) {
+            this.applyMpqChange(stagedPath, change);
+          }
+          // Drop cached handles so nothing holds the files about to be renamed
+          if (mpqChanges.length > 0) this.mpqManager?.closeAll();
+          if (binaryChanges.length > 0) {
+            this.applyBinaryChanges(stagedPath, binaryChanges);
+          }
+        },
+      }))
+    );
+  }
+
+  /** The real path, so links and different casings of one file are one target. */
+  private resolveTarget(change: QueuedChange): string {
+    const file =
+      change.type === "mpq-file"
+        ? path.resolve(
+            this.workspaceRoot,
+            decodeURIComponent(vscode.Uri.parse(change.uri).authority)
+          )
+        : path.resolve(change.filePath);
+    try {
+      return fs.realpathSync.native(file);
+    } catch {
+      return file; // Missing files are reported when they are copied
     }
   }
 
@@ -282,84 +296,73 @@ export class SaveQueue {
     }
   }
 
-  private async publishSingleMpqChange(change: MpqFileChange): Promise<void> {
+  /** Apply one edit to the archive at archivePath and check that it took. */
+  private applyMpqChange(archivePath: string, change: MpqFileChange): void {
     if (!this.mpqManager) {
       throw new Error("MPQ manager not available — cannot write to MPQ archives.");
     }
 
-    const uri = vscode.Uri.parse(change.uri);
-    const mpqName = decodeURIComponent(uri.authority);
-    const internalPath = uri.path.replace(/^\//, "");
+    const internalPath = vscode.Uri.parse(change.uri).path.replace(/^\//, "");
 
     // Encode content: binary (base64) for TBL files, latin1 for text files
     const data = change.isBinary
       ? Buffer.from(change.content, "base64")
       : Buffer.from(change.content, "latin1");
 
-    this.mpqManager.writeFile(mpqName, internalPath, new Uint8Array(data));
-    console.log(`[D2 Workshop] Published ${internalPath} to ${mpqName}`);
+    this.mpqManager.writeFile(archivePath, internalPath, new Uint8Array(data));
+    if (!data.equals(this.mpqManager.readFile(archivePath, internalPath))) {
+      throw new Error(`${internalPath} did not read back as written`);
+    }
 
     // Auto-delete corresponding .bin file when publishing a .txt change
-    // This forces the game engine to reparse the .txt on next launch
+    // This forces the game engine to reparse the .txt on next launch.
+    // A .bin that is present but cannot be removed fails the publish: the game
+    // would keep using it and ignore the edit.
     const autoDeleteBin = vscode.workspace
       .getConfiguration("d2workshop")
       .get<boolean>("autoDeleteBin", true);
     if (autoDeleteBin && internalPath.toLowerCase().endsWith(".txt")) {
-      const binPath = internalPath.replace(/\.txt$/i, ".bin");
-      try {
-        this.mpqManager.deleteFile(mpqName, binPath);
-        console.log(`[D2 Workshop] Deleted ${binPath} from ${mpqName} (forces engine reparse)`);
-      } catch {
-        // .bin may not exist — that's fine
-      }
+      this.mpqManager.deleteFile(
+        archivePath,
+        internalPath.replace(/\.txt$/i, ".bin")
+      );
     }
   }
 
-  private async publishBinaryChanges(
+  private applyBinaryChanges(
+    filePath: string,
     changes: BinaryGlobalChange[]
-  ): Promise<void> {
-    // Group changes by file
-    const byFile = new Map<string, BinaryGlobalChange[]>();
+  ): void {
+    const data = Buffer.from(fs.readFileSync(filePath));
+
     for (const change of changes) {
-      const existing = byFile.get(change.filePath) || [];
-      existing.push(change);
-      byFile.set(change.filePath, existing);
-    }
-
-    for (const [filePath, fileChanges] of byFile) {
-      const data = Buffer.from(fs.readFileSync(filePath));
-
-      for (const change of fileChanges) {
-        const offset = this.rvaToFileOffset(data, change.rva);
-        if (offset < 0) {
-          throw new Error(
-            `RVA 0x${change.rva.toString(16)} not found in ${path.basename(filePath)}`
-          );
-        }
-
-        if (offset + change.size > data.length) {
-          throw new Error(
-            `Write at offset ${offset} + ${change.size} bytes exceeds file size ${data.length} in ${path.basename(filePath)}`
-          );
-        }
-
-        switch (change.size) {
-          case 1:
-            data.writeUInt8(change.value, offset);
-            break;
-          case 2:
-            data.writeUInt16LE(change.value, offset);
-            break;
-          case 4:
-            data.writeUInt32LE(change.value, offset);
-            break;
-          default:
-            throw new Error(`Unsupported size: ${change.size}`);
-        }
+      const offset = this.rvaToFileOffset(data, change.rva);
+      if (offset < 0) {
+        throw new Error(`RVA 0x${change.rva.toString(16)} not found`);
       }
 
-      fs.writeFileSync(filePath, data);
+      if (offset + change.size > data.length) {
+        throw new Error(
+          `Write at offset ${offset} + ${change.size} bytes exceeds file size ${data.length}`
+        );
+      }
+
+      switch (change.size) {
+        case 1:
+          data.writeUInt8(change.value, offset);
+          break;
+        case 2:
+          data.writeUInt16LE(change.value, offset);
+          break;
+        case 4:
+          data.writeUInt32LE(change.value, offset);
+          break;
+        default:
+          throw new Error(`Unsupported size: ${change.size}`);
+      }
     }
+
+    fs.writeFileSync(filePath, data);
   }
 
   private rvaToFileOffset(peData: Buffer, rva: number): number {
