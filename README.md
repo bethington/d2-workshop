@@ -7,7 +7,7 @@ A VS Code extension for Diablo II 1.13c modding. Browse MPQ archives, edit game 
 ### MPQ Archive Browser
 - Browse MPQ archive contents in a tree view
 - Virtual `d2mpq://` filesystem lets you open files from MPQ archives directly
-- Read and write files inside MPQ archives using StormLib
+- Read files inside MPQ archives, and publish table edits back into them, using StormLib
 
 ### Table Editor
 - Edit `.txt` data tables (armor.txt, skills.txt, monstats.txt, etc.) with a spreadsheet-style UI
@@ -23,6 +23,7 @@ A VS Code extension for Diablo II 1.13c modding. Browse MPQ archives, edit game 
 - Properties panel with editable X/Y position and frame dimensions
 - Auto-detection of animation files based on frame size and count
 - GIMP integration: export as PNG (composite) or OpenRaster with layers (animation/button), import changes back
+- **Known gap:** sprite edits are saved only for loose `.dc6` files on disk. Edits to a sprite inside an MPQ archive are not written back and are lost when VS Code closes
 
 ### Binary Patcher
 - Patch `.dll` and `.exe` files using schema-defined hex edits
@@ -30,16 +31,18 @@ A VS Code extension for Diablo II 1.13c modding. Browse MPQ archives, edit game 
 - Verify and revert individual patches
 
 ### Save Queue
-- All changes are staged before applying
+- Table edits and binary global edits are staged before applying (sprite edits and binary patch toggles are not)
 - Cell-level diffs show exactly what changed (row name, column, old/new values)
 - Three-level tree view: file > row > column changes
-- Publish atomically to avoid partial updates
+- Publishing is all or nothing: new versions are built and checked beside the originals before any file is replaced. If a step fails, files already replaced are put back and every edit stays in the queue
+- Publishing needs free disk space for a second copy of each file it changes
+- Not covered: if the power fails or VS Code is killed while files are being swapped, some may be replaced and one may be missing. Each original is still beside its target as `<name>.d2w-old-...`; rename it back to restore it
 - Automatic backups of original files before first publish
 
 ### Mod Packages
 - Export your changes as a shareable JSON mod package
 - Import mod packages from other modders
-- Conflict detection and resolution
+- **Known gap:** there is no conflict detection. Importing a package silently replaces a queued edit to the same file
 
 ### Game Launcher
 - Launch Diablo II directly from VS Code with configurable command-line flags
@@ -139,7 +142,7 @@ Then press **F5** in VS Code to launch the Extension Development Host.
 4. Click a `.txt` file to open the Table Editor, or a `.dc6` file for the Sprite Viewer
 5. Make your edits, then click **Queue Save**
 6. Review changes in the **Save Queue** panel
-7. Click **Publish** to write all changes to the MPQ archives
+7. Click **Publish** to write all queued changes to the game files
 
 ## Configuration
 
@@ -162,7 +165,7 @@ src/
   providers/             VS Code editors, tree views, filesystem
   dc6/                   DC6 sprite parsing, encoding, palette handling
   binary/                Binary patching and PE parsing
-  mod/                   Save queue, mod packages, conflict resolution
+  mod/                   Save queue, mod packages
   launch/                Game launcher
   webviews/              React-based editor UIs
 schemas/                 Table and binary patch schemas

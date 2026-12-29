@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- **Publish is all or nothing** — new versions of every file are built and checked before any original is replaced; if a step fails, files already replaced are put back. Previously files were written one by one, so a failure could leave a mod half-changed
+- **Failed edits stay in the queue** — they were dropped after a partly failed publish
+- A `.bin` file that cannot be removed now fails the publish instead of being ignored, because the game would keep using it
+- README no longer claims conflict detection for mod packages, or that sprite edits inside MPQ archives are saved
+
 ## 0.1.8 - 2026-03-18
 
 ### Added
